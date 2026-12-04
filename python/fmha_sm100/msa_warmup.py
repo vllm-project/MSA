@@ -289,7 +289,13 @@ def warmup(
     workers = max_workers or min(max(len(to_run), 1), os.cpu_count() or 8)
     logger.info("MSA warmup: %d native kernels (%d FMHA variants to compile), %d workers",
                 len(items), len(missing), workers)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    import torch
+
+    from .q8kv4_decode_adapter import _cuda_device
+
+    # CUDA's current device is thread-local; new pool threads default to GPU 0.
+    with ThreadPoolExecutor(max_workers=workers, initializer=torch.cuda.set_device,
+                            initargs=(_cuda_device(device),)) as pool:
         # Each build waits on its own nvcc/ninja subprocess, so threads run them in parallel.
         for future in [pool.submit(item.build) for item in to_run]:
             future.result()
