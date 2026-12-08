@@ -547,8 +547,10 @@ template <class Traits> struct FMHACutlassSM100ParamsBuilder {
     if (status != cudaSuccess) {
       return status;
     }
+    // The FP8 V path has the TMA unpack V for its transposing loads; the FP16 operand path reads
+    // V packed, like K.
     status = build_kv_desc(dst.tma.v, src.v_ptr, src.num_kv_heads, src.v_stride_h, src.v_stride_n,
-                           src.total_page_num, true);
+                           src.total_page_num, !Traits::kF16Mma);
     if (status != cudaSuccess) {
       return status;
     }

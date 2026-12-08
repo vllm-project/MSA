@@ -21,6 +21,10 @@
 // compute for the running sum, instead of publishing (old_max, new_max) through TMEM for the
 // correction warps to redo it. Stats are exchanged once per item (final sum and max for the
 // epilogue) and the correction loop is V conversion only.
+//
+// FP16 operand path: P is FP16, which has headroom above the bias that E4M3 P lacks, so the
+// softmax keeps P, the running sum and O relative to a lazily moved origin instead of the running
+// max and rescales O only when the origin moves (see run_tiles_lazy_origin).
 
 namespace cutlass::fmha::collective {
 
@@ -34,6 +38,10 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
   static constexpr uint32_t kTmemRow16Offset = 0x100000u;
   static constexpr float kLog2E4m3Scale = 8.807354922057604f;
   static constexpr int kColumnsPerThread = Traits::kHeadGroup / 4;
+  // Lazy origin: P = 2^(kLog2E4m3Scale + scale * (score - origin)) has to stay below the largest
+  // finite FP16 value (just under 2^16), which bounds how far a head's running max may rise above
+  // its origin.
+  static constexpr float kLazyOriginOctaves = 7.f;
   static constexpr int kWordsPerHalf = Traits::kHeadGroup / 2;
 
   struct State {
@@ -328,6 +336,16 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
         qk[row * 2] = exp2f(p.x);
         qk[row * 2 + 1] = exp2f(p.y);
       }
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+      // FP16 P: the (row, column) words of the O store, so the P stage is two 128 B atoms of
+      // [head row][64 tokens].
+      uint32_t regs_p16[4];
+      CUTLASS_PRAGMA_UNROLL
+      for (int pair = 0; pair < 4; ++pair) {
+        regs_p16[pair] = pack_float2_to_f16(qk[pair * 2], qk[pair * 2 + 1]);
+      }
+      store_transposed_smem_16b_128x8(storage.smem_p.stage_ptr(stage), regs_p16, warp_group_lane);
+#else
       PackedPFragment regs_p;
       CUTLASS_PRAGMA_UNROLL
       for (int half = 0; half < 2; ++half) {
@@ -336,13 +354,16 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
             pack_float4_to_e4m3(qk[offset], qk[offset + 1], qk[offset + 2], qk[offset + 3]);
       }
       store_transposed_smem_8b_8x128(storage.smem_p.stage_ptr(stage), regs_p.data, warp_group_lane);
+#endif
     } else {
       float2 const neg_scaled_max23 =
           ffma2(make_f32x2(new_max[2], new_max[3]), neg_scale2, e4m3_bias2);
 
       float2 p01 = ffma2(make_f32x2(qk[0], qk[1]), scale2, neg_scaled_max01);
       float2 p23 = ffma2(make_f32x2(qk[2], qk[3]), scale2, neg_scaled_max01);
+#if !MINIMAX_MSA_Q8KV4_F16_MMA
       PackedPFragment regs_p;
+#endif
 
       qk[0] = exp2f(p01.x);
       float2 p45 = ffma2(make_f32x2(qk[4], qk[5]), scale2, neg_scaled_max23);
@@ -367,19 +388,32 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
       qk[10] = exp2f(p1011.x);
       float2 p1415 = ffma2(make_f32x2(qk[14], qk[15]), scale2, neg_scaled_max23);
       qk[11] = exp2f(p1011.y);
+#if !MINIMAX_MSA_Q8KV4_F16_MMA
       regs_p[0] = pack_float4_to_e4m3(qk[0], qk[1], qk[2], qk[3]);
+#endif
 
       qk[12] = exp2f(p1213.x);
       qk[13] = exp2f(p1213.y);
 
       qk[14] = exp2f(p1415.x);
       qk[15] = exp2f(p1415.y);
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+      // FP16 P: the (row, column) words of the O store, so the P stage is two 128 B atoms of
+      // [head row][64 tokens].
+      uint32_t regs_p16[8];
+      CUTLASS_PRAGMA_UNROLL
+      for (int pair = 0; pair < 8; ++pair) {
+        regs_p16[pair] = pack_float2_to_f16(qk[pair * 2], qk[pair * 2 + 1]);
+      }
+      store_transposed_smem_16b_128x16(storage.smem_p.stage_ptr(stage), regs_p16, warp_group_lane);
+#else
       regs_p[1] = pack_float4_to_e4m3(qk[4], qk[5], qk[6], qk[7]);
       regs_p[2] = pack_float4_to_e4m3(qk[8], qk[9], qk[10], qk[11]);
       regs_p[3] = pack_float4_to_e4m3(qk[12], qk[13], qk[14], qk[15]);
 
       store_transposed_smem_8b_16x128(storage.smem_p.stage_ptr(stage), regs_p.data,
                                       warp_group_lane);
+#endif
     }
     cutlass::arch::fence_view_async_shared();
   }
@@ -439,6 +473,130 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
       sum[3] = sum23.y;
     }
   }
+
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  // Lazy origin: rescale O to the new origin once PV(tile - 1) has completed. Out of line, so the
+  // tile loop carries a call instead of the wait and the O round trip; the factors travel as
+  // scalars so that they stay in registers across the call.
+  __device__ __noinline__ static void rescale_o(Storage &storage, uint32_t tmem_base,
+                                                uint32_t o_full_phase, float corr0, float corr1,
+                                                float corr2, float corr3) {
+    Sm100FmhaBarrier::wait(o_full_barrier(storage), o_full_phase, 230);
+    typename Correction::OFragment regs_o;
+    typename Correction::ScaleFragment scale;
+    scale[0] = corr0;
+    scale[1] = corr1;
+    scale[kColumnsPerThread - 2] = corr2;
+    scale[kColumnsPerThread - 1] = corr3;
+    Correction::load_o_regs(tmem_base, regs_o);
+    Correction::scale_o_regs(regs_o, scale);
+    Correction::store_o_regs(tmem_base, regs_o);
+  }
+
+  // The tiles of one item under the lazy origin. P, the running sum and the O accumulator are
+  // relative to `origin`, which moves to the running max only when some head's max has risen more
+  // than kLazyOriginOctaves above it; FP16 P holds the octaves in between. Softmax does not depend
+  // on that reference, so the result is that of the running-max form for every input, and a tile
+  // under the limit neither waits for the previous PV nor touches O.
+  //
+  // The fast tiles run in an inner loop whose only additions to the tile body are the limit test,
+  // a warp vote and the loop exit: every warp of the group holds the reduced max of every head
+  // column (a column group per lane & 3), so the vote is the same in all four warps. The rest
+  // follows that loop: the tile on which the origin moves (the item's first tile included: the
+  // limit starts at -FLT_MAX), the tile with the causal tail and the item's last tile.
+  //
+  // S(tile) is committed after every MMA issued before QK(tile), so PV(tile - 2) is complete when
+  // a tile has its S, and the O-full wait of a rescale is never more than one phase ahead of the
+  // barrier, however many tiles went without it.
+  CUTLASS_DEVICE void
+  run_tiles_lazy_origin(Storage &storage, uint32_t tmem_base, State const &state,
+                        Sm100FmhaKvTileRange const &tile_range, int tail_tile, int tail_bound,
+                        int warp_group_lane, float scale_softmax_log2, ColumnFragment &origin,
+                        ColumnFragment &running_max, ColumnFragment &sum) const {
+    int const tiles = tile_range.count;
+    int const tail_local = tail_tile - tile_range.begin;
+    // The score distance that the headroom of FP16 P covers.
+    float const origin_slack = kLazyOriginOctaves / scale_softmax_log2;
+    ColumnFragment origin_limit;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < kColumnsPerThread; ++i) {
+      origin_limit[i] = -FLT_MAX;
+    }
+    ScoreFragment qk;
+    // Load a tile's S and update the running max; true when the origin has to move.
+    auto load_scores = [&](int tile, bool apply_tail_mask) {
+      int const s_event = state.s_event + tile;
+      int const s_stage = s_event & 1;
+      Sm100FmhaBarrier::wait(s_full_barrier(storage, s_stage), full_phase(s_event, 2),
+                             static_cast<uint32_t>(200 + s_stage));
+      load_s_regs(qk, tmem_base, s_stage);
+      if (apply_tail_mask) {
+        apply_dense_tail_mask(qk, tile_range.begin + tile, tail_bound, warp_group_lane);
+      }
+      local_col_max(running_max, qk);
+      reduce_col_max(storage, running_max, warp_group_lane);
+      bool above_limit = false;
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < kColumnsPerThread; ++i) {
+        above_limit |= running_max[i] > origin_limit[i];
+      }
+      return __any_sync(0xffffffffu, above_limit) != 0;
+    };
+    // Store the tile's P against the origin, release its S stage and add P to the running sum.
+    auto store_p = [&](int tile) {
+      int const s_stage = (state.s_event + tile) & 1;
+      make_p_and_store(storage, s_stage, qk, warp_group_lane, origin, scale_softmax_log2);
+      Sm100FmhaBarrier::arrive(s_empty_barrier(storage, s_stage));
+      ColumnFragment one;
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < kColumnsPerThread; ++i) {
+        one[i] = 1.f;
+      }
+      update_sum_from_p(sum, qk, one);
+    };
+
+    int tile = 0;
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (;;) {
+      // The next tile that leaves the fast loop by position.
+      int const stop = (tail_local >= tile && tail_local < tiles - 1) ? tail_local : tiles - 1;
+      bool origin_moves = false;
+      CUTLASS_PRAGMA_NO_UNROLL
+      for (; tile < stop; ++tile) {
+        origin_moves = load_scores(tile, false);
+        if (origin_moves) {
+          break;
+        }
+        store_p(tile);
+      }
+      if (!origin_moves) {
+        origin_moves = load_scores(tile, tile == tail_local);
+      }
+      if (origin_moves) {
+        if (tile > 0) {
+          // O and the running sum hold earlier tiles: bring both to the new origin.
+          ColumnFragment corr;
+          make_corr(origin, running_max, scale_softmax_log2, corr);
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < kColumnsPerThread; ++i) {
+            sum[i] *= corr[i];
+          }
+          rescale_o(storage, tmem_base, full_phase(state.o_event + tile - 1, 1), corr[0], corr[1],
+                    corr[kColumnsPerThread - 2], corr[kColumnsPerThread - 1]);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kColumnsPerThread; ++i) {
+          origin[i] = running_max[i];
+          origin_limit[i] = running_max[i] + origin_slack;
+        }
+      }
+      store_p(tile);
+      if (++tile >= tiles) {
+        break;
+      }
+    }
+  }
+#endif
 
   // One tile with the O rescale on this warpgroup. `o_full_phase` is the phase of PV(tile - 1)
   // (for tile 0: the previous item's last PV, waited but not rescaled) so that the o_full wait is
@@ -526,6 +684,13 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
     // resolved which); every other tile is fully visible.
     int const tail_tile = Ring::tail_tile(record);
     int const tail_bound = tail_tile * Traits::kTileKv + Ring::tail_limit(record);
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+    // `old_max` is the origin and `new_max` the running max; the sum and O end relative to the
+    // origin, which is what the epilogue gets as the item's max.
+    run_tiles_lazy_origin(storage, tmem_base, state, tile_range, tail_tile, tail_bound,
+                          warp_group_lane, scale_softmax_log2, old_max, new_max, sum);
+    ColumnFragment const &final_max = old_max;
+#else
     auto advance_stage = [&](int local_tile, int global_tile, auto apply_tail_mask) {
       int const s_event = state.s_event + local_tile;
       process_tile<decltype(apply_tail_mask)::value>(
@@ -543,6 +708,8 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
         advance_stage(tile, global_tile, cute::false_type{});
       }
     }
+    ColumnFragment const &final_max = new_max;
+#endif
 
     // One stats exchange per item: (sum, max) for the correction warps' epilogue.
     int const final_local_event = state.local_event;
@@ -550,7 +717,7 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
     Sm100FmhaBarrier::wait(softmax_local_empty_barrier(storage, final_local_stage),
                            empty_phase(final_local_event, 2),
                            static_cast<uint32_t>(220 + final_local_stage));
-    store_stats(tmem_base, final_local_event, sum, new_max);
+    store_stats(tmem_base, final_local_event, sum, final_max);
     Sm100FmhaBarrier::arrive(softmax_local_full_barrier(storage, final_local_stage));
     state.s_event += tiles;
     state.local_event += 1;

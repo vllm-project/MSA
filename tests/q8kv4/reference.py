@@ -4,14 +4,18 @@
 """Independent fp32 reference for Q8KV4 sparse decode.
 
 Dequantization follows the cache's data contract rather than the kernel: each value is
-``E2M1(code) x E4M3(block_scale) x global_scale``. The kernel feeds ``code x block_scale`` to an
-FP8 tensor core, so that product is requantized to E4M3 here as well, with the block scale
-staged by ``2**-block_scale_shift`` first when the cache uses that convention.
+``E2M1(code) x E4M3(block_scale) x global_scale``. What reaches the tensor cores depends on the
+kernel's operand format, and the reference follows it. The FP8-operand paths feed
+``code x block_scale`` requantized to E4M3, with the block scale staged by
+``2**-block_scale_shift`` first when the cache uses that convention. The FP16-operand path
+(SM107) feeds the product itself, which is exact in FP16 for every block scale.
 """
 
 from __future__ import annotations
 
 import torch
+
+from fmha_sm100.decode_q8kv4 import jit
 
 from .cases import HEAD_DIM, PAGE_SIZE, SM_SCALE, DecodeInputs
 
@@ -25,10 +29,17 @@ def dequantize(
     *,
     global_scale: float = 1.0,
     block_scale_shift: int = 0,
+    requantize: bool = True,
 ) -> torch.Tensor:
-    """``[..., 128, 64]`` packed codes and ``[..., 128, 8]`` linear scales to fp32 values."""
+    """``[..., 128, 64]`` packed codes and ``[..., 128, 8]`` linear scales to fp32 values.
+
+    ``requantize`` rounds ``code x staged block scale`` to E4M3, as the FP8-operand kernels do;
+    without it the product is kept, and the staging shift cancels exactly.
+    """
     lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=codes.device)
     values = torch.stack((codes & 0x0F, codes >> 4), dim=-1).reshape(*codes.shape[:-1], HEAD_DIM)
+    if not requantize:
+        return lut[values.long()] * scale.float().repeat_interleave(16, dim=-1) * global_scale
     staged_scale = (scale.float() / (1 << block_scale_shift)).clamp(-E4M3_MAX, E4M3_MAX)
     staged_scale = staged_scale.to(torch.float8_e4m3fn).float()
     products = lut[values.long()] * staged_scale.repeat_interleave(16, dim=-1)
@@ -44,11 +55,14 @@ class PageDequantizer:
     """
 
     def __init__(self, codes: torch.Tensor, scale: torch.Tensor, *, global_scale: float = 1.0,
-                 block_scale_shift: int = 0):
+                 block_scale_shift: int = 0, requantize: bool | None = None):
+        """``requantize`` defaults to what the Q8KV4 kernel on the codes' device does; pass
+        ``True`` for a reference of the FP8 ``kv_mode3`` backend."""
         self._codes = codes
         self._scale = scale
         self._global_scale = global_scale
         self._block_scale_shift = block_scale_shift
+        self._requantize = jit.requantizes_kv(codes.device) if requantize is None else requantize
         self._cache: dict[tuple[int, int], torch.Tensor] = {}
 
     def __call__(self, physical_page: int, head: int) -> torch.Tensor:
@@ -56,7 +70,9 @@ class PageDequantizer:
         block = self._cache.get(key)
         if block is None:
             block = dequantize(self._codes[physical_page, head], self._scale[physical_page, head],
-                               global_scale=self._global_scale, block_scale_shift=self._block_scale_shift)
+                               global_scale=self._global_scale,
+                               block_scale_shift=self._block_scale_shift,
+                               requantize=self._requantize)
             self._cache[key] = block
         return block
 

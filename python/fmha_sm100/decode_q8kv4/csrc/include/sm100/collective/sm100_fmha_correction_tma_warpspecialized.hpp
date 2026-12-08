@@ -865,7 +865,14 @@ template <class Traits> struct Sm100FmhaCorrectionTmaWarpspecialized {
     load_stats(tmem_base, final_event, stats);
     Sm100FmhaBarrier::arrive_cluster_zero(softmax_local_empty_barrier(storage, final_stage));
 
-    Sm100FmhaBarrier::wait(o_full_barrier(storage), full_phase(state.o_event + tiles - 1, 1), 304);
+    if constexpr (Traits::kF16Mma) {
+      // One arrival per item with tiles, after its last PV; softmax_event counts the same items.
+      Sm100FmhaBarrier::wait(storage.pipelines.ptr(Barriers::kItemDoneArv1),
+                             full_phase(state.softmax_event, 1), 305);
+    } else {
+      Sm100FmhaBarrier::wait(o_full_barrier(storage), full_phase(state.o_event + tiles - 1, 1),
+                             304);
+    }
 
     ScaleFragment total_sum;
     ScaleFragment final_scale;

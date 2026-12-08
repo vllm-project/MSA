@@ -43,6 +43,7 @@ MAX_TOPK = 64
 MAX_BLOCK_SCALE_SHIFT = 7
 _QMUL4_DEQUANT = "qmul4"
 _FP16_DEQUANT = "fp16_fallback"
+_FP16_MMA_DEQUANT = "fp16_mma"
 def _write_text_if_changed(path: Path, content: str) -> None:
     if path.is_file() and path.read_text(encoding="utf-8") == content:
         return
@@ -121,9 +122,25 @@ def _qmul4_disabled() -> bool:
 
 @cache
 def _dequant_mode(arch: str) -> str:
-    if _qmul4_disabled() or not _supports_qmul4(arch):
-        return _FP16_DEQUANT
-    return _QMUL4_DEQUANT
+    """How the kernel turns NVFP4 keys and values into tensor-core operands.
+
+    ``qmul4`` and ``fp16_fallback`` requantize code x block scale to E4M3 for FP8 MMAs, with the
+    QMUL4 instruction or through FP16. ``fp16_mma`` keeps the FP16 product, which is exact, and
+    runs both MMAs on FP16 operands; its shared-memory layout needs the oversized configuration,
+    so it is the SM107 path.
+    """
+    if not _qmul4_disabled() and _supports_qmul4(arch):
+        return _QMUL4_DEQUANT
+    return _FP16_MMA_DEQUANT if arch == "107a" else _FP16_DEQUANT
+
+
+def requantizes_kv(device=None) -> bool:
+    """Whether the kernel for ``device`` requantizes ``code x block_scale`` to E4M3.
+
+    True on the FP8-operand paths; False on the FP16-operand path, where keys and values enter
+    the MMAs as the exact product.
+    """
+    return _dequant_mode(_target_arch(device)) != _FP16_MMA_DEQUANT
 
 
 @lru_cache(maxsize=1)
@@ -194,7 +211,7 @@ def _nvcc_flags(dequant_mode: str, arch: str, block_scale_shift: int = 0) -> str
         "-use_fast_math",
         "-DNDEBUG",
         f"-DMINIMAX_MSA_Q8KV4_HAS_QMUL4={int(dequant_mode == _QMUL4_DEQUANT)}",
-        f"-DMINIMAX_MSA_Q8KV4_RAW_KV_STAGES={12 if arch == '107a' else 8}",
+        f"-DMINIMAX_MSA_Q8KV4_F16_MMA={int(dequant_mode == _FP16_MMA_DEQUANT)}",
         # ptxas spills the softmax warps' live state on sm_107a when the launch bounds carry the
         # min-blocks hint; the other targets do not and keep it (see the forward decode kernel).
         f"-DMINIMAX_MSA_Q8KV4_MIN_BLOCKS_HINT={0 if arch == '107a' else 1}",
@@ -489,4 +506,5 @@ __all__ = [
     "get_fmha_fwd_variant",
     "get_plan_fn",
     "get_reduction_module",
+    "requantizes_kv",
 ]

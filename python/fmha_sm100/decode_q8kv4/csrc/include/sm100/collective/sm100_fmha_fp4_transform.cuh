@@ -190,6 +190,67 @@ void convert_e4m3x4_scales_to_f16x2_pair(uint32_t &f16x2_01, uint32_t &f16x2_23,
 }
 #endif
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+// FP16 operand path: the E4M3 block scales of two head-dim groups as one f16x2 word, times
+// 2^-shift.
+CUTLASS_DEVICE
+uint32_t convert_e4m3x2_scales_to_f16x2(uint16_t scale_e4m3x2) {
+  uint32_t scale_f16x2;
+  asm volatile("{\n"
+               "cvt.rn.f16x2.e4m3x2 %0, %1;\n"
+#if MINIMAX_MSA_Q8KV4_BLOCK_SCALE_SHIFT != 0
+               "mul.rn.f16x2 %0, %0, %2;\n"
+#endif
+               "}\n"
+               : "=&r"(scale_f16x2)
+               : "h"(scale_e4m3x2), "r"(kBlockScaleMultF16x2));
+  return scale_f16x2;
+}
+
+// FP16 operand path: one packed word of a token (eight E2M1 codes, two per byte, in head-dim
+// order) times the token's block scale, as four f16x2 words; the product is exact in FP16.
+// `scale_f16x2` holds the token's scales of two head-dim groups and `high_group` picks the half;
+// the {h, h} pack folds into the HMUL2 operand swizzle.
+CUTLASS_DEVICE
+void convert_packed_e2m1x8_to_f16x8(uint4 &dst, uint32_t fp4x8, uint32_t scale_f16x2,
+                                    bool high_group) {
+#define MSA_Q8KV4_E2M1X8_TO_F16X8(SCALE_HALF)                                                      \
+  asm volatile("{\n"                                                                               \
+               ".reg .b16 scale_lo, scale_hi;\n"                                                   \
+               ".reg .b32 scale;\n"                                                                \
+               ".reg .b8 code0, code1, code2, code3;\n"                                            \
+               ".reg .b32 f16_0, f16_1, f16_2, f16_3;\n"                                           \
+               "mov.b32 {scale_lo, scale_hi}, %5;\n"                                               \
+               "mov.b32 scale, {" SCALE_HALF ", " SCALE_HALF "};\n"                                \
+               "mov.b32 {code0, code1, code2, code3}, %4;\n"                                       \
+               "cvt.rn.f16x2.e2m1x2 f16_0, code0;\n"                                               \
+               "cvt.rn.f16x2.e2m1x2 f16_1, code1;\n"                                               \
+               "cvt.rn.f16x2.e2m1x2 f16_2, code2;\n"                                               \
+               "cvt.rn.f16x2.e2m1x2 f16_3, code3;\n"                                               \
+               "mul.rn.f16x2 %0, f16_0, scale;\n"                                                  \
+               "mul.rn.f16x2 %1, f16_1, scale;\n"                                                  \
+               "mul.rn.f16x2 %2, f16_2, scale;\n"                                                  \
+               "mul.rn.f16x2 %3, f16_3, scale;\n"                                                  \
+               "}\n"                                                                               \
+               : "=&r"(dst.x), "=&r"(dst.y), "=&r"(dst.z), "=&r"(dst.w)                            \
+               : "r"(fp4x8), "r"(scale_f16x2))
+  if (high_group) {
+    MSA_Q8KV4_E2M1X8_TO_F16X8("scale_hi");
+  } else {
+    MSA_Q8KV4_E2M1X8_TO_F16X8("scale_lo");
+  }
+#undef MSA_Q8KV4_E2M1X8_TO_F16X8
+}
+
+// Two E4M3 values as one f16x2 word (exact).
+CUTLASS_DEVICE
+uint32_t convert_e4m3x2_to_f16x2(uint16_t e4m3x2) {
+  uint32_t f16x2;
+  asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f16x2) : "h"(e4m3x2));
+  return f16x2;
+}
+#endif
+
 #if MINIMAX_MSA_Q8KV4_HAS_QMUL4
 // QMUL4 V path: E4M3 scale word consumed directly.
 CUTLASS_DEVICE
@@ -343,6 +404,13 @@ void tmem_store_32x32b_x8(uint32_t tmem_addr, uint32_t const (&src)[8]) {
 }
 
 CUTLASS_DEVICE
+void tmem_store_32x32b_x16(uint32_t tmem_addr, uint32_t const (&src)[16]) {
+  cute::SM100_TMEM_STORE_32dp32b16x::copy(src[0], src[1], src[2], src[3], src[4], src[5], src[6],
+                                          src[7], src[8], src[9], src[10], src[11], src[12],
+                                          src[13], src[14], src[15], tmem_addr);
+}
+
+CUTLASS_DEVICE
 void store_transposed_smem_8b_8x128(uint8_t *smem_base, uint32_t const (&src)[2],
                                     int warp_group_lane) {
   int const warp_idx = warp_group_lane >> 5;
@@ -419,6 +487,14 @@ uint32_t pack_float4_to_e4m3(float x0, float x1, float x2, float x3) {
   cutlass::Array<float, 4> src = cutlass::make_Array(x0, x1, x2, x3);
   cutlass::Array<cutlass::float_e4m3_t, 4> dst = Converter::convert(src);
   return reinterpret_cast<uint32_t const &>(dst);
+}
+
+// Two FP32 values as one f16x2 word (x0 in the low half).
+CUTLASS_DEVICE
+uint32_t pack_float2_to_f16(float x0, float x1) {
+  uint32_t packed;
+  asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(packed) : "f"(x1), "f"(x0));
+  return packed;
 }
 
 CUTLASS_DEVICE

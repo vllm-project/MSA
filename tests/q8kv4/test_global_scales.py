@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from fmha_sm100.decode_q8kv4 import BatchDecodeWithPagedKVCacheWrapper
+from fmha_sm100.decode_q8kv4 import BatchDecodeWithPagedKVCacheWrapper, jit
 
 from .cases import KV_HEADS, SM_SCALE, SMOKE_CASES, global_scale, make_inputs, scale_bytes_times_pow2
 from .conftest import run_timed
@@ -59,10 +59,14 @@ def test_te_style_cache_matches_reference_and_needs_staging(device, case, num_kv
     if num_kv_splits is None:
         unstaged = run_wrapper(inputs, block_scale_shift=0, k_scale=k_scale, v_scale_kernel=v_scale,
                                kv_global_scale=globals_, label=f"{case.name} TE-style unstaged")
-        diff = (unstaged.float() - reference.float()).abs()
-        assert int((diff > 0.05 + 0.05 * reference.float().abs()).sum()) > 0, (
-            "full-range block scales must saturate without staging; the control lost its purpose"
-        )
+        if jit.requantizes_kv(device):
+            diff = (unstaged.float() - reference.float()).abs()
+            assert int((diff > 0.05 + 0.05 * reference.float().abs()).sum()) > 0, (
+                "full-range block scales must saturate without staging; the control lost its purpose"
+            )
+        else:
+            # FP16 operands hold every code x block scale product, staged or not.
+            assert_close_to_reference(unstaged, reference, label=f"{case.name} TE-style unstaged")
 
 
 @pytest.mark.parametrize("case", CASES[:1])

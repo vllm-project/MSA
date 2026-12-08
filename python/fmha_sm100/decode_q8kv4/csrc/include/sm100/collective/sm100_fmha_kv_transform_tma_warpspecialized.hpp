@@ -26,8 +26,10 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
   static constexpr int kScaleReorderBarrierId = 5;
   static constexpr int kAssistRawKvReleaseVBarrierId = 8;
   static constexpr int kAssistScaleReorderBarrierId = 7;
-  // Fraction of V tiles converted by the transform warpgroup: 1 in kTransformVTilePeriod.
-  static constexpr int kTransformVTilePeriod = 4;
+  // Fraction of V tiles converted by the transform warpgroup: 1 in kTransformVTilePeriod. The
+  // FP16 K conversion leaves the transform warpgroup less room for V, so the correction warpgroup
+  // takes more of the V tiles there.
+  static constexpr int kTransformVTilePeriod = Traits::kF16Mma ? 16 : 4;
   // Consecutive uses of a raw V stage are one ring cycle (kNumStagesRawKv / 2 tiles) apart. When
   // the cycle is not a multiple of the period, those uses alternate between the transform and the
   // correction warpgroups. A parity wait on the stage's full barrier cannot tell "this phase is
@@ -193,6 +195,46 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
     fence_tmem_store();
   }
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  // FP16 K: thread = token = TMEM lane (QK contracts over the head dims, so K needs no
+  // transposition). The thread loads its token's eight block scales (one 8-byte row) and 64
+  // packed bytes, and stores the 128 head dims as 64 TMEM columns of its lane, 16 per pair of
+  // head-dim groups: the stage's own columns and those of the V stage behind it.
+  CUTLASS_DEVICE void transform_k_stage_f16(uint32_t tmem_base, int stage_idx, int lane_idx,
+                                            int warp_group_warp_idx,
+                                            uint8_t const *smem_stage_base) const {
+    static_assert(Traits::kHeadDim == 128 && Traits::kScaleGroupSize == 16,
+                  "FP16 K stage layout is specialized for eight 16-dim groups.");
+    uint8_t const *raw_stage_base = smem_stage_base;
+    uint8_t const *scale_stage_base = smem_stage_base + Traits::kRawKvDataBytesPerStage;
+    int const token = warp_group_warp_idx * cutlass::NumThreadsPerWarp + lane_idx;
+
+    uint2 const scales = *reinterpret_cast<uint2 const *>(scale_stage_base + token * 8);
+    uint4 codes[4];
+    CUTLASS_PRAGMA_UNROLL
+    for (int pair = 0; pair < 4; ++pair) {
+      codes[pair] = *reinterpret_cast<uint4 const *>(raw_stage_base +
+                                                     packed_fp4_swizzled_offset(token, pair * 16));
+    }
+    CUTLASS_PRAGMA_UNROLL
+    for (int pair = 0; pair < 4; ++pair) {
+      uint32_t const scale_word = pair < 2 ? scales.x : scales.y;
+      uint16_t const scale_pair = static_cast<uint16_t>((pair & 1) ? scale_word >> 16 : scale_word);
+      uint32_t const scale_f16 = convert_e4m3x2_scales_to_f16x2(scale_pair);
+      uint4 f16[4];
+      convert_packed_e2m1x8_to_f16x8(f16[0], codes[pair].x, scale_f16, false);
+      convert_packed_e2m1x8_to_f16x8(f16[1], codes[pair].y, scale_f16, false);
+      convert_packed_e2m1x8_to_f16x8(f16[2], codes[pair].z, scale_f16, true);
+      convert_packed_e2m1x8_to_f16x8(f16[3], codes[pair].w, scale_f16, true);
+      uint32_t const words[16] = {f16[0].x, f16[0].y, f16[0].z, f16[0].w, f16[1].x, f16[1].y,
+                                  f16[1].z, f16[1].w, f16[2].x, f16[2].y, f16[2].z, f16[2].w,
+                                  f16[3].x, f16[3].y, f16[3].z, f16[3].w};
+      tmem_store_32x32b_x16(tmem_base + tmem_stage_col(stage_idx, pair * 4), words);
+    }
+    fence_tmem_store();
+  }
+#endif
+
 #if MINIMAX_MSA_Q8KV4_HAS_QMUL4 && MINIMAX_MSA_Q8KV4_BLOCK_SCALE_SHIFT != 0
   // Block-scale staging on the QMUL4 path: the converters multiply the raw E4M3 scale words, so
   // the stage's 1 KB scale block is shifted in place once, 128 threads x 8 consecutive bytes
@@ -300,6 +342,63 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
   }
 #endif
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  // FP16 V: thread = token. The thread loads its token quad's block scales and its token's 64
+  // packed bytes first, then converts and stores its 128 head dims as sixteen 16 B segments of its
+  // own row (eight per 64-dim block). A warp-wide store then lands on 32 different token rows, and
+  // no load follows a store within a tile. Scales past valid_tokens are zeroed (see
+  // visible_v_scale_mask for why), so the stage needs no prepare pass.
+  CUTLASS_DEVICE void transform_v_stage_f16(uint8_t *v16_stage_base, int lane_idx,
+                                            int warp_group_warp_idx, uint8_t const *smem_stage_base,
+                                            int valid_tokens) const {
+    static_assert(Traits::kHeadDim == 128 && Traits::kScaleGroupSize == 16,
+                  "FP16 V stage layout is specialized for eight 16-dim groups.");
+    uint8_t const *raw_stage_base = smem_stage_base;
+    uint8_t const *scale_stage_base = smem_stage_base + Traits::kRawKvDataBytesPerStage;
+    int const token = warp_group_warp_idx * cutlass::NumThreadsPerWarp + lane_idx;
+
+    // Word g of the token quad's 32 scale bytes holds group g's scales of the four tokens.
+    uint4 const scale_lo = *reinterpret_cast<uint4 const *>(scale_stage_base + (token >> 2) * 32);
+    uint4 const scale_hi =
+        *reinterpret_cast<uint4 const *>(scale_stage_base + (token >> 2) * 32 + 16);
+    uint32_t const scale_words[8] = {scale_lo.x, scale_lo.y, scale_lo.z, scale_lo.w,
+                                     scale_hi.x, scale_hi.y, scale_hi.z, scale_hi.w};
+    uint4 codes[4];
+    CUTLASS_PRAGMA_UNROLL
+    for (int pair = 0; pair < 4; ++pair) {
+      codes[pair] = *reinterpret_cast<uint4 const *>(raw_stage_base +
+                                                     packed_fp4_swizzled_offset(token, pair * 16));
+    }
+
+    uint32_t const selector = scale_pair_selector(token & 3);
+    constexpr int kBlockBytes = Traits::kTileKv * 128; // 64 FP16 dims per token row
+    uint8_t *row = v16_stage_base + token * 128;
+    CUTLASS_PRAGMA_UNROLL
+    for (int pair = 0; pair < 4; ++pair) {
+      // (group 2 * pair scale, group 2 * pair + 1 scale) of this token.
+      uint32_t scale_pair =
+          byte_permute(scale_words[2 * pair], scale_words[2 * pair + 1], selector);
+      if (token >= valid_tokens) {
+        scale_pair = 0;
+      }
+      uint32_t const scale_f16 = convert_e4m3x2_scales_to_f16x2(static_cast<uint16_t>(scale_pair));
+      uint4 f16[4];
+      convert_packed_e2m1x8_to_f16x8(f16[0], codes[pair].x, scale_f16, false);
+      convert_packed_e2m1x8_to_f16x8(f16[1], codes[pair].y, scale_f16, false);
+      convert_packed_e2m1x8_to_f16x8(f16[2], codes[pair].z, scale_f16, true);
+      convert_packed_e2m1x8_to_f16x8(f16[3], codes[pair].w, scale_f16, true);
+      uint8_t *block_row = row + (pair >> 1) * kBlockBytes;
+      int const first_segment = (pair & 1) * 4;
+      CUTLASS_PRAGMA_UNROLL
+      for (int segment = 0; segment < 4; ++segment) {
+        *reinterpret_cast<uint4 *>(block_row + (((first_segment + segment) ^ (token & 7)) << 4)) =
+            f16[segment];
+      }
+    }
+    cutlass::arch::fence_view_async_shared();
+  }
+#endif
+
   CUTLASS_DEVICE void transform_v_stage(uint32_t tmem_base, int stage_idx, int lane_idx,
                                         int warp_group_warp_idx,
                                         uint8_t const *smem_stage_base) const {
@@ -365,8 +464,13 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
     stage_k_scales(storage.smem_kv.stage_ptr(raw_stage), lane_idx, warp_group_warp_idx);
 #endif
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+    transform_k_stage_f16(tmem_base, transformed_stage, lane_idx, warp_group_warp_idx,
+                          storage.smem_kv.stage_ptr(raw_stage));
+#else
     transform_k_stage(tmem_base, transformed_stage, lane_idx, warp_group_warp_idx,
                       storage.smem_kv.stage_ptr(raw_stage));
+#endif
 
     Sm100FmhaBarrier::arrive(transformed_full_barrier(storage, transformed_stage));
     sync_transform_warpgroup_before_raw_release(kRawKvReleaseBarrierId);
@@ -390,6 +494,11 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
                            transformed_empty_phase, static_cast<uint32_t>(460 + transformed_stage));
     Sm100FmhaBarrier::wait(kv_full_barrier(storage, raw_stage), raw_full_phase,
                            static_cast<uint32_t>(440 + raw_stage));
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+    // V stage of this slot of the transformed ring: the shared-memory stage the PV MMA reads.
+    transform_v_stage_f16(storage.smem_v16.stage_ptr(transformed_stage >> 1), lane_idx,
+                          warp_group_warp_idx, storage.smem_kv.stage_ptr(raw_stage), valid_tokens);
+#else
 #if MINIMAX_MSA_Q8KV4_HAS_QMUL4
 #if MINIMAX_MSA_Q8KV4_BLOCK_SCALE_SHIFT != 0
     stage_v_scales(storage.smem_kv.stage_ptr(raw_stage), lane_idx, warp_group_warp_idx,
@@ -406,6 +515,7 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
 
     transform_v_stage(tmem_base, transformed_stage, lane_idx, warp_group_warp_idx,
                       storage.smem_kv.stage_ptr(raw_stage));
+#endif
 
     Sm100FmhaBarrier::arrive(transformed_full_barrier(storage, transformed_stage));
     sync_transform_warpgroup_before_raw_release(release_barrier_id);

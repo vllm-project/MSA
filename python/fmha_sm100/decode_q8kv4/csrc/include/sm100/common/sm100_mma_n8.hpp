@@ -33,4 +33,52 @@ struct Sm100MmaF8TsM128N8 {
   }
 };
 
+// FP16 operands with A from TMEM and B from shared memory; M128, the N (8 or 16) and the operand
+// majors come from the caller's instruction descriptor.
+struct Sm100MmaF16TsM128 {
+  CUTE_HOST_DEVICE static void fma(uint32_t tmem_a, uint64_t desc_b, uint32_t tmem_c,
+                                   uint32_t accumulate, uint64_t instr_desc) {
+#if defined(CUTE_ARCH_TCGEN05_F16F32_MMA_ENABLED)
+    if (cute::elect_one_sync()) {
+      uint32_t const zero_mask = 0;
+      asm volatile("{\n\t"
+                   ".reg .pred p;\n\t"
+                   "setp.ne.b32 p, %4, 0;\n\t"
+                   "tcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, "
+                   "{%5, %5, %5, %5}, p;\n\t"
+                   "}\n"
+                   :
+                   : "r"(tmem_c), "r"(tmem_a), "l"(desc_b), "r"(uint32_t(instr_desc >> 32)),
+                     "r"(accumulate), "r"(zero_mask));
+    }
+#else
+    CUTE_INVALID_CONTROL_PATH("FP16 MMA requires tcgen05 f16 support.");
+#endif
+  }
+};
+
+// FP16 operands, both from shared memory; M128, the N (8 or 16) and the operand majors come from
+// the caller's instruction descriptor.
+struct Sm100MmaF16SsM128 {
+  CUTE_HOST_DEVICE static void fma(uint64_t desc_a, uint64_t desc_b, uint32_t tmem_c,
+                                   uint32_t accumulate, uint64_t instr_desc) {
+#if defined(CUTE_ARCH_TCGEN05_F16F32_MMA_ENABLED)
+    if (cute::elect_one_sync()) {
+      uint32_t const zero_mask = 0;
+      asm volatile("{\n\t"
+                   ".reg .pred p;\n\t"
+                   "setp.ne.b32 p, %4, 0;\n\t"
+                   "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, "
+                   "{%5, %5, %5, %5}, p;\n\t"
+                   "}\n"
+                   :
+                   : "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(uint32_t(instr_desc >> 32)),
+                     "r"(accumulate), "r"(zero_mask));
+    }
+#else
+    CUTE_INVALID_CONTROL_PATH("FP16 MMA requires tcgen05 f16 support.");
+#endif
+  }
+};
+
 } // namespace cutlass::fmha::collective

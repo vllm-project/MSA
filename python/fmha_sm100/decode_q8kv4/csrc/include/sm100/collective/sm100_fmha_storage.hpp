@@ -31,8 +31,8 @@ template <class Traits> struct TmemLayout {
   static_assert(kEnd == 512, "SM100 TMEM has 512 columns per SM.");
   static_assert(kColsPerPreparedKvStage == 32,
                 "q8kv4 FMHA forward expects 32 TMEM columns per KV stage.");
-  static_assert(kPreparedKvStages == Traits::kNumStagesTransform,
-                "prepared KV TMEM staging must match the TransformKv pipeline.");
+  static_assert(kPreparedKvStages >= Traits::kNumStagesTransform,
+                "prepared KV TMEM staging must hold the TransformKv pipeline.");
 };
 
 template <class Traits> struct BarrierLayout {
@@ -74,7 +74,10 @@ template <class Traits> struct BarrierLayout {
   // producer arrival, empty one arrival per consuming warp.
   static constexpr int kSelectionFullArv1 = kWorkIdStorageEmptyArv512 + 2;
   static constexpr int kSelectionEmptyArvWarps = kSelectionFullArv1 + Traits::kNumSelectionStages;
-  static constexpr int kNumUsedSlots = kSelectionEmptyArvWarps + Traits::kNumSelectionStages;
+  // FP16 operand path (appended): one arrival per item, after its last PV. The epilogue waits on
+  // it for O, so the softmax does not have to wait for PVs on the epilogue's behalf.
+  static constexpr int kItemDoneArv1 = kSelectionEmptyArvWarps + Traits::kNumSelectionStages;
+  static constexpr int kNumUsedSlots = kItemDoneArv1 + (Traits::kF16Mma ? 1 : 0);
 
   static_assert(kNumUsedSlots <= Traits::kNumBarrierSlots,
                 "barrier layout must fit the pipeline storage.");
@@ -110,6 +113,24 @@ template <class Traits> struct SharedStorage {
     }
   };
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  // Q as FP16: [64-dim atom][head row][128 B], SW128, the layout of an FP16 P stage.
+  struct alignas(1024) SmemQ16 {
+    uint8_t data[Traits::kNumStagesQ * 2 * Traits::kSmemQBytesPerStage];
+
+    CUTLASS_DEVICE uint8_t *stage_ptr(int stage) {
+      return data + stage * 2 * Traits::kSmemQBytesPerStage;
+    }
+  };
+
+  // FP16 V stages, the PV MMA's MN-major A operand: [64-dim block][token][128 B], SW128.
+  struct alignas(1024) SmemV16 {
+    uint8_t data[Traits::kNumStagesV16 * Traits::kV16StageBytes];
+
+    CUTLASS_DEVICE uint8_t *stage_ptr(int stage) { return data + stage * Traits::kV16StageBytes; }
+  };
+#endif
+
   struct alignas(128) SmemPageOffsetsKv {
     int32_t data[Traits::kNumPageOffsetStages][Traits::kPageOffsetsPerStage];
   };
@@ -118,7 +139,7 @@ template <class Traits> struct SharedStorage {
     uint8_t data[Traits::kSmemPBytes];
 
     CUTLASS_DEVICE uint8_t *stage_ptr(int stage) {
-      return data + stage * Traits::kSmemQBytesPerStage;
+      return data + stage * Traits::kSmemPBytesPerStage;
     }
   };
 
@@ -165,7 +186,8 @@ template <class Traits> struct SharedStorage {
       for (int slot = lane_idx; slot < Traits::kNumBarrierSlots;
            slot += cutlass::NumThreadsPerWarp) {
         uint32_t const arrive_count =
-            slot >= Barriers::kSelectionEmptyArvWarps ? Traits::kSelectionConsumerWarps
+            Traits::kF16Mma && slot >= Barriers::kItemDoneArv1 ? 1u
+            : slot >= Barriers::kSelectionEmptyArvWarps ? Traits::kSelectionConsumerWarps
             : slot >= Barriers::kSelectionFullArv1    ? 1u
             : slot < Barriers::kArv32Offset           ? 1u
             : slot < Barriers::kArv128Offset          ? 32u
@@ -176,9 +198,17 @@ template <class Traits> struct SharedStorage {
     }
   };
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  // The V stages come first and fill the first 128 KB, which keeps their stores and operand
+  // reads in an address range of their own; no code depends on the order.
+  SmemV16 smem_v16;
+#endif
   SmemQ smem_q;
   SmemKv smem_kv;
   SmemP smem_p;
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  SmemQ16 smem_q16;
+#endif
   SmemPageOffsetsKv smem_page_offsets_kv;
   SmemSelection smem_selection;
   SmemO smem_o;
@@ -197,6 +227,10 @@ template <class Traits> struct SharedStorage {
   CUTLASS_DEVICE int32_t *merge_flag_ptr() { return merge_flag; }
 
 
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+  static_assert(sizeof(SmemV16) == 128 * 1024,
+                "the FP16 V stages fill the first 128 KB of the layout.");
+#endif
   static_assert(sizeof(SmemQ) == Traits::kNumStagesQ * Traits::kSmemQBytesPerStage,
                 "SmemQ must match the q8kv4 FMHA forward layout.");
   static_assert(sizeof(SmemKv) == Traits::kNumStagesRawKv * Traits::kRawKvStageBytes,

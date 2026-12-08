@@ -117,8 +117,9 @@ decode wrapper, see the **CuTe-DSL deep dive**:
 Sparse decode on an NVFP4 KV cache (uint8 `[pages, 2 * Hkv, 128, 72]` per-head K/V
 slots, passed as `cache[:, 0::2]` / `cache[:, 1::2]`, with fp32 global scales) runs on
 the Q8KV4 kernel when the batch fits it; `fmha_sm100_plan`
-takes `decode_backend`, `kv_dtype` and `block_scale_shift` to steer that. QMUL4
-dequantization needs CUDA 13.4 or newer, older toolkits build an FP16 fallback.
+takes `decode_backend`, `kv_dtype` and `block_scale_shift` to steer that. On SM100/SM103
+QMUL4 dequantization needs CUDA 13.4 or newer and older toolkits build an FP16 fallback;
+SM107 runs the tensor cores on FP16 operands.
 See:
 
 - [`python/fmha_sm100/decode_q8kv4/README.md`](python/fmha_sm100/decode_q8kv4/README.md)

@@ -224,7 +224,7 @@ CUTLASS_DEVICE void run_fwd_mainloop_device(Sm100FmhaFwdKernelParams<Traits> con
                 state, work_tile.kv_tile_begin, work_tile.kv_tile_end);
           }
         }
-        Sm100FmhaMmaTmaWarpspecialized<Traits>::commit_acquired_s_tail(storage, state);
+        Sm100FmhaMmaTmaWarpspecialized<Traits>{}.finish_items(storage, state);
       } else if (warp_idx == Traits::kPaddingWarpStart) {
         configure_worker_register_budget<Traits>();
       }
@@ -267,6 +267,10 @@ CUTLASS_DEVICE void run_fwd_mainloop_device(Sm100FmhaFwdKernelParams<Traits> con
         typename Sm100FmhaMmaTmaWarpspecialized<Traits>::State state;
         Sm100FmhaMmaTmaWarpspecialized<Traits>{}.run_tile(storage, params, batch_idx, kv_head_idx,
                                                           q_token_idx, lane_idx, state);
+#if MINIMAX_MSA_Q8KV4_F16_MMA
+        // One item per CTA: its last two PVs are still queued behind its QKs.
+        Sm100FmhaMmaTmaWarpspecialized<Traits>{}.finish_items(storage, state);
+#endif
       } else if (warp_idx == Traits::kPaddingWarpStart) {
         configure_worker_register_budget<Traits>();
       }
@@ -408,7 +412,7 @@ CUTLASS_DEVICE void run_fwd_mainloop_device(Sm100FmhaFwdKernelParams<Traits> con
           work_tile_info = cute::get<0>(next_work);
           advance_scheduler_consumer(work_id_consumer_state, cute::get<1>(next_work));
         } while (work_tile_info.is_valid_tile);
-        Sm100FmhaMmaTmaWarpspecialized<Traits>::commit_acquired_s_tail(storage, state);
+        Sm100FmhaMmaTmaWarpspecialized<Traits>{}.finish_items(storage, state);
       } else if (warp_idx == Traits::kSchedulerWarpStart) {
         configure_worker_register_budget<Traits>();
         WorkIdPipelineState work_id_consumer_state;
