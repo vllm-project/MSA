@@ -199,8 +199,10 @@ template <class Traits> struct SharedStorage {
   };
 
 #if MINIMAX_MSA_Q8KV4_F16_MMA
-  // The V stages come first and fill the first 128 KB, which keeps their stores and operand
-  // reads in an address range of their own; no code depends on the order.
+  // The V stages come first and fill the first 128 KB. They carry the most shared-memory traffic
+  // of the kernel: every V tile is stored there and read back by the PV MMA. In an address range
+  // of their own, those stores and operand reads run into fewer shared-memory bank conflicts
+  // with the loads and stores of the other buffers. No code depends on the order.
   SmemV16 smem_v16;
 #endif
   SmemQ smem_q;

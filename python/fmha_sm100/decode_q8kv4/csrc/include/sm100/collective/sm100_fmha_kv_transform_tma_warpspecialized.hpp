@@ -345,9 +345,10 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
 #if MINIMAX_MSA_Q8KV4_F16_MMA
   // FP16 V: thread = token. The thread loads its token quad's block scales and its token's 64
   // packed bytes first, then converts and stores its 128 head dims as sixteen 16 B segments of its
-  // own row (eight per 64-dim block). A warp-wide store then lands on 32 different token rows, and
-  // no load follows a store within a tile. Scales past valid_tokens are zeroed (see
-  // visible_v_scale_mask for why), so the stage needs no prepare pass.
+  // own row (eight per 64-dim block). A warp-wide store then lands on 32 different token rows,
+  // which with the 128 B swizzle keeps it free of shared-memory bank conflicts, and no load
+  // follows a store within a tile. Scales past valid_tokens are zeroed (see visible_v_scale_mask
+  // for why), so the stage needs no prepare pass.
   CUTLASS_DEVICE void transform_v_stage_f16(uint8_t *v16_stage_base, int lane_idx,
                                             int warp_group_warp_idx, uint8_t const *smem_stage_base,
                                             int valid_tokens) const {
