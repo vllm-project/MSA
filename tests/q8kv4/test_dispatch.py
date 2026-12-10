@@ -38,6 +38,11 @@ class ApiHarness:
         self.reference = sparse_decode_reference(
             self.inputs, PageDequantizer(self.inputs.k_codes, self.inputs.k_scale), PageDequantizer(self.inputs.v_codes, self.inputs.v_scale)
         )
+        # kv_mode 3 feeds FP8 tensor cores on every architecture.
+        self.kv_mode3_reference = sparse_decode_reference(
+            self.inputs, PageDequantizer(self.inputs.k_codes, self.inputs.k_scale, requantize=True),
+            PageDequantizer(self.inputs.v_codes, self.inputs.v_scale, requantize=True)
+        )
 
     def plan(self, num_q_heads=None, **kwargs):
         inputs = self.inputs
@@ -90,7 +95,8 @@ def test_auto_backend_plans_and_runs_the_q8kv4_kernel(harness):
 def test_kv_mode3_still_serves_the_same_inputs(harness):
     plan = harness.plan(decode_backend="kv_mode3")
     assert plan[3].get(PLAN_KEY) is None
-    assert_close_to_reference(harness.run(plan, label="api kv_mode3"), harness.reference, label="kv_mode3 vs reference")
+    assert_close_to_reference(harness.run(plan, label="api kv_mode3"), harness.kv_mode3_reference,
+                              label="kv_mode3 vs reference")
 
 
 def test_one_plan_serves_layers_with_different_topk_lists(harness):
@@ -124,7 +130,8 @@ def test_unfit_batches_and_calls_fall_back_or_raise(harness):
     assert plan_gqa4[3].get(PLAN_KEY) is None
     reference_gqa4 = sparse_decode_reference(
         harness.inputs.__class__(**{**vars(inputs), "q": q_gqa4, "gqa": 4}),
-        PageDequantizer(inputs.k_codes, inputs.k_scale), PageDequantizer(inputs.v_codes, inputs.v_scale))
+        PageDequantizer(inputs.k_codes, inputs.k_scale, requantize=True),
+        PageDequantizer(inputs.v_codes, inputs.v_scale, requantize=True))
     assert_close_to_reference(harness.run(plan_gqa4, q=q_gqa4, label="api gqa4"), reference_gqa4, label="GQA 4 on kv_mode3")
     with pytest.raises(ValueError, match="cannot plan this batch"):
         harness.plan(num_q_heads=KV_HEADS * 4, decode_backend="q8kv4")

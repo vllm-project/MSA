@@ -10,11 +10,13 @@ import torch
 
 from fmha_sm100.decode_q8kv4 import BatchDecodeWithPagedKVCacheWrapper, plan_decode
 
-from .cases import KV_HEADS, PAGE_SIZE, SMOKE_CASES, make_inputs
+from .cases import HEAD_DIM, KV_HEADS, PAGE_SIZE, SMOKE_CASES, DecodeCase, make_inputs
 from .reference import PageDequantizer, assert_close_to_reference, sparse_decode_reference
 from .runners import run_wrapper
 
 CASE = SMOKE_CASES[1]  # ragged lengths, one query token each
+# Many items per CTA in every schedule.
+MULTI_WAVE_CASE = DecodeCase("b64_s10000_q8", (10_000,) * 64, q_len=8, seed=41)
 
 
 def _positions(inputs):
@@ -59,6 +61,25 @@ def test_selection_lists_follow_the_list_not_the_position(device, kind):
     )
     out = run_wrapper(inputs, label=f"contract {kind}")
     assert_close_to_reference(out, reference, label=f"contract {kind}")
+
+
+@pytest.mark.parametrize("num_kv_splits", (None, 1, 4), ids=("auto", "nosplit", "split4"))
+def test_items_without_a_selection_do_not_stall_their_neighbours(device, num_kv_splits):
+    """A list that selects nothing yields zeros, and the items next to it in a CTA's work list
+    still complete: one kept item, then four empty ones, in item order."""
+    inputs = make_inputs(MULTI_WAVE_CASE, device)
+    rows, heads, _ = inputs.topk_indices.shape
+    kept = (torch.arange(rows * heads, device=device) % 5 == 0).reshape(rows, heads)
+    inputs.topk_indices[~kept] = -1
+    reference = sparse_decode_reference(
+        inputs, PageDequantizer(inputs.k_codes, inputs.k_scale),
+        PageDequantizer(inputs.v_codes, inputs.v_scale)
+    )
+    label = f"empty items split {num_kv_splits}"
+    out = run_wrapper(inputs, num_kv_splits=num_kv_splits, label=label)
+    assert_close_to_reference(out, reference, label=label)
+    empty_rows = out.reshape(rows, heads, inputs.gqa, HEAD_DIM)[~kept]
+    assert not empty_rows.any(), "an empty item must be zeros"
 
 
 def test_plan_rejects_invalid_metadata(device):

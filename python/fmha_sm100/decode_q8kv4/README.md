@@ -7,18 +7,19 @@ automatically; this page documents that routing and the package's own API.
 
 ## Requirements
 
-- CUDA Toolkit 12.9 or newer for SM100/SM103, 13.4 or newer for SM107. The fast dequantization
-  path uses the QMUL4 instruction, which `ptxas` accepts from CUDA 13.4 on; older toolkits build
-  an FP16 dequantization fallback automatically (about 1.3x slower on B300). SM107 always uses
-  the fallback.
+- CUDA Toolkit 12.9 or newer for SM100/SM103, 13.4 or newer for SM107. On SM100/SM103 the fast
+  dequantization path uses the QMUL4 instruction, which `ptxas` accepts from CUDA 13.4 on; older
+  toolkits build an FP16 dequantization fallback automatically (about 1.3x slower on B300). Both
+  requantize keys and values to E4M3 for FP8 tensor-core operands. SM107 dequantizes keys and
+  values to FP16 and runs the tensor cores on FP16 operands.
 - CUTLASS headers: the repository submodule provides 4.8 for SM100/SM103/SM107. A newer checkout
   can be selected through `CUTLASS_ROOT`.
 - Kernels are JIT-compiled on first use into `MINFER_FMHA_CACHE_DIR` (or `TORCH_EXTENSIONS_DIR`,
   or `~/.cache/minfer/fmha_sm100`), one binary per GQA ratio, split mode and block-scale shift.
 
 Environment switches: `FMHA_SM100_DECODE_Q8KV4_ARCH` selects the target for offline builds
-without a device; `FMHA_SM100_DECODE_Q8KV4_DISABLE_QMUL4=1` builds the FP16 fallback on a
-toolchain that supports QMUL4.
+without a device; `FMHA_SM100_DECODE_Q8KV4_DISABLE_QMUL4=1` builds the FP16 fallback for
+SM100/SM103 on a toolchain that supports QMUL4.
 
 ## Through `fmha_sm100`
 
@@ -77,6 +78,8 @@ callers that keep them together; its `run` accepts a `topk_indices` override.
   block scales use the full E4M3 range next to a global scale (products up to 6 x 448). The kernel
   divides the block scales by `2 ** shift` before the product and folds the factor back exactly;
   block scales below `2 ** (shift - 6)` round to E4M3 subnormals. Each shift is a separate binary.
+  On SM107 the FP16 operands hold every product exactly, so the result does not depend on the
+  shift there.
 - `seq_lens`: `[B]` int32 KV lengths; `kv_indices`: flat int32 physical page list with
   `kv_indptr` (`[B + 1]`) giving each request's first entry, one page at least per request.
 - `topk_indices`: `[B * q_len_per_req, Hkv, topk]` int32 logical page ids relative to the request,
@@ -86,7 +89,10 @@ callers that keep them together; its `run` accepts a `topk_indices` override.
 - `out`: `[B * q_len_per_req, Hq, 128]` bf16.
 
 Supported: head dim 128, page size 128, 8 or 16 Q heads per KV head, causal only. Runs are
-bitwise deterministic for identical inputs. A plan holds at most 65536 sequences (a work item
+bitwise deterministic for identical inputs. SM100/SM103 feed the tensor cores `code x block_scale`
+requantized to E4M3 and E4M3 attention weights; SM107 feeds the exact product and FP16 attention
+weights, so outputs of the two differ within the tolerance of the tests' fp32 reference. A plan
+holds at most 65536 sequences (a work item
 keeps the sequence index in 16 bits); a schedule without split KV, which large batches take unless
 their last wave is split, at most 65535 sequences x query tokens (gridDim.z). Planning raises past
 either.
@@ -96,9 +102,10 @@ either.
 ```bash
 python -m pytest tests/q8kv4 -q -m "not full"   # smoke set
 python -m pytest tests/q8kv4 -q                  # full matrices
-FMHA_SM100_DECODE_Q8KV4_DISABLE_QMUL4=1 python -m pytest tests/q8kv4 -q   # FP16 fallback path
+FMHA_SM100_DECODE_Q8KV4_DISABLE_QMUL4=1 python -m pytest tests/q8kv4 -q   # FP16 fallback (SM100/SM103)
 python benchmarks/bench_q8kv4_decode.py --suite mtp --backends q8kv4,kv_mode3
 ```
 
-The tests generate their inputs and carry an fp32 reference; the benchmark replays CUDA graphs
+The tests generate their inputs and carry an fp32 reference that follows the operand format of
+the architecture under test; the benchmark replays CUDA graphs
 over page regions larger than twice the L2 and needs an exclusive GPU.

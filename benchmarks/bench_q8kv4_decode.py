@@ -149,8 +149,12 @@ def run_case(case: DecodeCase, backend: str, *, gqa: int, shift: int, device, l2
     check = inputs_per_slot[0]
     out = check.call().clone()
     torch.cuda.synchronize()
-    reference = sparse_decode_reference(check.inputs, PageDequantizer(check.inputs.k_codes, check.inputs.k_scale),
-                                        PageDequantizer(check.inputs.v_codes, check.inputs.v_scale))
+    # The Q8KV4 kernel's operand format follows the architecture; kv_mode 3 feeds FP8 tensor cores.
+    requantize = True if backend == "kv_mode3" else None
+    reference = sparse_decode_reference(
+        check.inputs,
+        PageDequantizer(check.inputs.k_codes, check.inputs.k_scale, requantize=requantize),
+        PageDequantizer(check.inputs.v_codes, check.inputs.v_scale, requantize=requantize))
     diff = (out.float() - reference.float()).abs()
     violations = int((diff > 0.05 + 0.05 * reference.float().abs()).sum())
     ref_max_diff = float(diff.max())

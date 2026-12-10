@@ -58,26 +58,42 @@ template <int HeadGroup = 16> struct Sm100FmhaQ8Kv4BaseTraits {
   static constexpr int kCorrectionMaxRegisters = 128;
   static constexpr int kTransformKvMaxRegisters = 144;
 
-  static constexpr int kNumStagesQ = 2;
-#ifndef MINIMAX_MSA_Q8KV4_RAW_KV_STAGES
-#define MINIMAX_MSA_Q8KV4_RAW_KV_STAGES 8
+#ifndef MINIMAX_MSA_Q8KV4_F16_MMA
+#error "The Q8KV4 JIT must define MINIMAX_MSA_Q8KV4_F16_MMA"
 #endif
-  // Raw (TMA-landed) KV ring depth in half-tile stages; 8 on SM100. Deeper rings need the
-  // oversized shared-memory configuration (see set_smem_attribute()).
-  static constexpr int kNumStagesRawKv = MINIMAX_MSA_Q8KV4_RAW_KV_STAGES;
-  static constexpr int kNumStagesTransform = 12;
+  // FP16 operands: K and V are dequantized to FP16, where code x block scale is exact, and the QK
+  // and PV MMAs take FP16 operands. K is stored thread = token onto the token's TMEM lane; V is
+  // stored token-major to shared memory, the PV MMA's MN-major A operand; Q is converted from E4M3
+  // once per item and P is stored as FP16. The layout is larger than the standard shared-memory
+  // limit and takes the oversized configuration (see set_smem_attribute()). Otherwise K and V are
+  // requantized to E4M3 into TMEM and the MMAs take FP8 operands.
+  static constexpr bool kF16Mma = MINIMAX_MSA_Q8KV4_F16_MMA != 0;
+
+  static constexpr int kNumStagesQ = 2;
+  // Raw (TMA-landed) KV ring depth in half-tile stages.
+  static constexpr int kNumStagesRawKv = 8;
+  // Transformed ring depth in half-tile stages (K even, V odd). FP8 operands: twelve TMEM stages.
+  // FP16 operands: a K stage takes its own TMEM columns and those of the V stage behind it, and
+  // every V stage is one shared-memory stage.
+  static constexpr int kNumStagesTransform = kF16Mma ? 8 : 12;
+  static constexpr int kV16StageBytes = kTileKv * kHeadDim * 2;
+  static constexpr int kNumStagesV16 = kF16Mma ? kNumStagesTransform / 2 : 0;
   static constexpr int kNumTmemCols = 512;
 
   static constexpr int kSmemQBytesPerStage = kTileQ * kHeadDim;
-  static constexpr int kRawKvDataBytesPerStage = kTileKv * kHeadDim;
+  // Raw stage data: the cache packs two E2M1 codes per byte. The FP8 V path has the TMA unpack
+  // them to one byte per code for its transposing loads; the FP16 path reads K and V packed.
+  static constexpr int kRawKvDataBytesPerStage =
+      kF16Mma ? kTileKv * kHeadDim / 2 : kTileKv * kHeadDim;
   static constexpr int kRawKvScaleBytesPerStage = kTileKv * (kHeadDim / kScaleGroupSize);
   // Scale layout in the cache. K: byte token * 8 + group (one 8-byte row per token). V: byte
   // (token / 4) * 32 + group * 4 + token % 4, so each aligned 4-byte word holds the scales of four
   // consecutive tokens for one head-dim group, the order the V converters consume (a converted V
   // word covers four tokens at one dim; a K word covers four dims of one token).
   // FP16 fallback: a prepare pass converts each stage's V scales to F16 pairs (2x scratch) so the
-  // V loop needs no scale conversions. The QMUL4 path consumes the E4M3 words in place.
-  static constexpr bool kF16VScaleScratch = !MINIMAX_MSA_Q8KV4_HAS_QMUL4;
+  // V loop needs no scale conversions. The QMUL4 and FP16-operand paths consume the E4M3 words in
+  // place.
+  static constexpr bool kF16VScaleScratch = !MINIMAX_MSA_Q8KV4_HAS_QMUL4 && !kF16Mma;
   static constexpr int kRawKvScaleScratchBytesPerStage =
       kF16VScaleScratch ? 2 * kRawKvScaleBytesPerStage : 0;
   static constexpr int kRawKvStageBytes =
@@ -91,7 +107,8 @@ template <int HeadGroup = 16> struct Sm100FmhaQ8Kv4BaseTraits {
   static constexpr int kNumSelectionStages = 4;
   static constexpr int kSelectionConsumerWarps = kNumLoadWarps + kNumMmaWarps + kNumSoftmaxWarps +
                                                  kNumCorrectionWarps + kNumTransformKvWarps;
-  static constexpr int kSmemPBytes = kNumStagesQ * kSmemQBytesPerStage;
+  static constexpr int kSmemPBytesPerStage = (kF16Mma ? 2 : 1) * kSmemQBytesPerStage;
+  static constexpr int kSmemPBytes = kNumStagesQ * kSmemPBytesPerStage;
   static constexpr int kSmemOBytes = kHeadGroup * kHeadDim * 2;
   // Balanced-schedule merge: a segment's workspace slot is one block of 16 rows x 256 B bf16
   // partial O followed by the 16 row LSEs, so the last arriving segment of an item fetches each
@@ -111,18 +128,22 @@ template <int HeadGroup = 16> struct Sm100FmhaQ8Kv4BaseTraits {
   static constexpr bool kEnableSplitKvPath = false;
   static constexpr bool kEnableStaticPath = true;
 
+  static_assert(!kF16Mma || !MINIMAX_MSA_Q8KV4_HAS_QMUL4,
+                "QMUL4 produces E4M3 operands; the FP16 operand path does not use it.");
   static_assert(kTransformKvWarpStart + kNumTransformKvWarps == kNumWarps,
                 "FMHA forward decode uses all 16 warps in the q8kv4 task layout.");
   static_assert(kSmemQBytesPerStage == kHeadGroup * 128,
                 "q8kv4 FMHA forward Q stage should match the expected SmemQ tile.");
-  static_assert(kRawKvDataBytesPerStage == 16384,
-                "q8kv4 FMHA forward raw KV stage stores one unpacked byte per fp4.");
+  static_assert(kRawKvDataBytesPerStage == (kF16Mma ? 8192 : 16384),
+                "q8kv4 FMHA forward raw KV stage stores one unpacked byte per fp4, or the packed "
+                "nibbles on the FP16 operand path.");
   static_assert(kRawKvScaleBytesPerStage == 1024,
                 "q8kv4 FMHA forward scale stage stores one E4M3 byte per 16 values.");
   static_assert(kRawKvScaleScratchBytesPerStage == (kF16VScaleScratch ? 2048 : 0),
                 "q8kv4 FMHA forward scale scratch holds one F16 scale tile on the fallback path "
                 "and nothing when the converters read the E4M3 words in place.");
-  static_assert(kRawKvStageBytes == 16384 + 1024 + kRawKvScaleScratchBytesPerStage,
+  static_assert(kRawKvStageBytes ==
+                    kRawKvDataBytesPerStage + 1024 + kRawKvScaleScratchBytesPerStage,
                 "raw KV stage size must match the transformed-KV path.");
   static_assert(kRawKvTmaBytes == 9216,
                 "raw KV TMA transaction bytes must match the SmemKv pipeline.");
