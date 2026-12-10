@@ -162,3 +162,18 @@ def test_serving_paths_need_no_build_after_warmup(device, monkeypatch, name):
     torch.cuda.synchronize()
     requested = set(jit.requested_fmha_variants()) - before
     assert requested <= set(report.fmha_variants), sorted(requested - set(report.fmha_variants))
+
+
+def test_builds_run_on_the_callers_device(monkeypatch):
+    """Pool threads start on GPU 0; every build must see the device warmup was called on."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("two CUDA devices required")
+    from fmha_sm100 import msa_warmup
+
+    seen = []
+    items = [msa_warmup.WarmupItem(f"probe {i}", lambda: seen.append(torch.cuda.current_device()))
+             for i in range(4)]
+    monkeypatch.setattr(msa_warmup, "plan_warmup", lambda *args, **kwargs: items)
+    with torch.cuda.device(1):
+        warmup(**CONFIGS["bf16_kv4"])
+    assert seen == [1] * 4
